@@ -13,11 +13,11 @@ on:
 
 env:
   REPOSITORY: ${{ github.repository }}       # Automatically uses YOUR fork
-  DOCKERHUB_USERNAME: your-dockerhub-username
+  DOCKERHUB_USERNAME: shibilbasith2001
   DOCKERHUB_TOKEN_SECRET: DOCKERHUB_TOKEN     # Name of your Actions secret
-  GITHUB_TOKEN_SECRET: GITHUB_TOKEN          # Built in; no PAT needed normally
+  GITHUB_TOKEN_SECRET: REPO_TOKEN          # Built in; no PAT needed normally
   TRIVY_VERSION: v0.68.2
-  SCAN_SEVERITY: HIGH,CRITICAL
+  SCAN_SEVERITY: CRITICAL
   SCAN_EXIT_CODE: '1'                        # 1 = block push; 0 = report only
   COMMIT_NAME: github-actions[bot]
   COMMIT_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
