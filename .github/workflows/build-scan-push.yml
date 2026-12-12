@@ -1,0 +1,168 @@
+# Save this file as .github/workflows/build-scan-push.yml in your repository.
+name: Build, scan, push and update Kubernetes
+
+# ================= STUDENT SETTINGS: EDIT ONLY THIS SECTION =================
+on:
+  push:
+    branches: [main]                         # Your application branch
+    paths:                                  # Application folders to watch
+      - 'admin/**'
+      - 'frontend/**'
+      - 'backend/**'
+  workflow_dispatch: {}                     # Manual run builds all three apps
+
+env:
+  REPOSITORY: ${{ github.repository }}       # Automatically uses YOUR fork
+  DOCKERHUB_USERNAME: your-dockerhub-username
+  DOCKERHUB_TOKEN_SECRET: DOCKERHUB_TOKEN     # Name of your Actions secret
+  GITHUB_TOKEN_SECRET: GITHUB_TOKEN          # Built in; no PAT needed normally
+  TRIVY_VERSION: v0.68.2
+  SCAN_SEVERITY: HIGH,CRITICAL
+  SCAN_EXIT_CODE: '1'                        # 1 = block push; 0 = report only
+  COMMIT_NAME: github-actions[bot]
+  COMMIT_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+
+  # One row per app: source folder|Docker Hub image name|deployment YAML path
+  # These paths and image names match Shibil-Basith/kubernetes-demo.
+  APPLICATIONS: |
+    admin|shoplite-admin|kubernetes/admin-deployment.yaml
+    frontend|shoplite-frontend|kubernetes/frontend-deployment.yaml
+    backend|shoplite-backend|kubernetes/backend-deployment.yaml
+# ================= END OF STUDENT SETTINGS ================================
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the source commit
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.REPOSITORY }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          token: ${{ secrets[env.GITHUB_TOKEN_SECRET] }}
+
+      - name: Find changed applications
+        id: changes
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [[ "$REPOSITORY" != "$GITHUB_REPOSITORY" ]]; then
+            echo "::error::REPOSITORY must point to the repository running this workflow."
+            exit 1
+          fi
+          changed="$RUNNER_TEMP/changed-apps.txt"
+          : > "$changed"
+          while IFS='|' read -r folder image manifest; do
+            [[ -n "$folder" ]] || continue
+            if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ||
+                  -z "$BEFORE_SHA" || "$BEFORE_SHA" =~ ^0+$ ]]; then
+              echo "$folder|$image|$manifest" >> "$changed"
+            elif ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              # For example, the previous commit is unavailable after a force push.
+              echo "$folder|$image|$manifest" >> "$changed"
+            else
+              git diff --name-only -z "$BEFORE_SHA" "$GITHUB_SHA" -- "$folder/" > "$RUNNER_TEMP/app-diff"
+              if [[ -s "$RUNNER_TEMP/app-diff" ]]; then
+                echo "$folder|$image|$manifest" >> "$changed"
+              fi
+            fi
+          done <<< "$APPLICATIONS"
+          if [[ -s "$changed" ]]; then
+            echo 'any=true' >> "$GITHUB_OUTPUT"
+            cat "$changed"
+          else
+            echo 'any=false' >> "$GITHUB_OUTPUT"
+          fi
+          # Unique per source commit AND build attempt; no shared latest tag.
+          echo "IMAGE_TAG=sha-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+
+      - name: Install the image scanner
+        if: steps.changes.outputs.any == 'true'
+        uses: aquasecurity/setup-trivy@e07451d2e059ed86c2870430ea286b3a9e0bf241
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+
+      - name: Build changed applications
+        if: steps.changes.outputs.any == 'true'
+        run: |
+          while IFS='|' read -r folder image manifest; do
+            docker build --pull \
+              --tag "$DOCKERHUB_USERNAME/$image:$IMAGE_TAG" "$folder"
+          done < "$RUNNER_TEMP/changed-apps.txt"
+
+      - name: Scan every built image before pushing any images
+        if: steps.changes.outputs.any == 'true'
+        run: |
+          while IFS='|' read -r folder image manifest; do
+            trivy image --image-src docker --scanners vuln \
+              --severity "$SCAN_SEVERITY" --exit-code "$SCAN_EXIT_CODE" \
+              --timeout 10m "$DOCKERHUB_USERNAME/$image:$IMAGE_TAG"
+          done < "$RUNNER_TEMP/changed-apps.txt"
+
+      - name: Log in to Docker Hub
+        if: steps.changes.outputs.any == 'true'
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets[env.DOCKERHUB_TOKEN_SECRET] }}
+        run: |
+          echo "$DOCKERHUB_TOKEN" | docker login \
+            --username "$DOCKERHUB_USERNAME" --password-stdin
+
+      - name: Push scanned images
+        if: steps.changes.outputs.any == 'true'
+        run: |
+          while IFS='|' read -r folder image manifest; do
+            docker push "$DOCKERHUB_USERNAME/$image:$IMAGE_TAG"
+          done < "$RUNNER_TEMP/changed-apps.txt"
+
+      - name: Update and commit Kubernetes image references
+        if: steps.changes.outputs.any == 'true'
+        run: |
+          git config user.name "$COMMIT_NAME"
+          git config user.email "$COMMIT_EMAIL"
+          # Retry if another commit arrives while the images are being published.
+          for attempt in 1 2 3; do
+            git fetch origin "$GITHUB_REF_NAME"
+            git checkout -B image-update FETCH_HEAD
+            while IFS='|' read -r folder image manifest; do
+              # Never publish an old image over newer application source.
+              if ! git diff --quiet "$GITHUB_SHA" HEAD -- "$folder/"; then
+                echo "::error::Newer changes exist in $folder. Rerun the latest workflow for that application."
+                exit 1
+              fi
+              # Each of this project's deployment files contains exactly one image.
+              # Fail explicitly if students later add a sidecar or change the layout.
+              count=$(grep -Ec '^[[:space:]]+image:' "$manifest" || true)
+              if [[ "$count" != "1" ]]; then
+                echo "::error::Expected exactly one image field in $manifest; found $count."
+                exit 1
+              fi
+              sed -i -E \
+                "s|^([[:space:]]+image:).*|\1 $DOCKERHUB_USERNAME/$image:$IMAGE_TAG|" \
+                "$manifest"
+              git add -- "$manifest"
+            done < "$RUNNER_TEMP/changed-apps.txt"
+            if git diff --cached --quiet; then
+              echo 'Image references are already up to date.'
+              exit 0
+            fi
+            git commit -m "ci: update Kubernetes images for ${GITHUB_SHA:0:12}"
+            if git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"; then
+              exit 0
+            fi
+          done
+          echo '::error::Could not push manifest updates. Check branch rules and token permissions, then rerun.'
+          exit 1
+
+      - name: Log out of Docker Hub
+        if: always() && steps.changes.outputs.any == 'true'
+        run: docker logout
